@@ -1,0 +1,76 @@
+# Custom SuperGateway with Playwright browsers and web VNC
+FROM supercorp/supergateway:latest
+
+# Install Node.js dependencies and Playwright browsers
+USER root
+
+# Install system dependencies needed for Playwright and web VNC
+RUN apk add --no-cache \
+    chromium \
+    nss \
+    freetype \
+    harfbuzz \
+    ca-certificates \
+    ttf-freefont \
+    yarn \
+    xvfb \
+    x11vnc \
+    fluxbox \
+    websockify \
+    python3 \
+    py3-pip \
+    git
+
+# Install noVNC from source
+RUN git clone https://github.com/novnc/noVNC.git /opt/novnc && \
+    ln -s /opt/novnc/vnc.html /opt/novnc/index.html
+
+# Install Playwright MCP globally
+RUN npm install -g @playwright/mcp
+
+# Set Chromium path for Playwright
+ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium-browser
+
+# Create startup script that starts everything
+COPY <<EOF /usr/local/bin/start-with-vnc.sh
+#!/bin/sh
+set -e
+
+echo "Starting X virtual framebuffer..."
+pkill -f Xvfb || true
+rm -f /tmp/.X99-lock
+Xvfb :99 -screen 0 1024x768x16 -nolisten tcp -nolisten unix &
+export DISPLAY=:99
+
+echo "Waiting for X server..."
+sleep 2
+
+echo "Starting window manager..."
+pkill -f fluxbox || true
+fluxbox &
+
+echo "Starting VNC server..."
+pkill -f x11vnc || true
+x11vnc -display :99 -nopw -forever -shared -rfbport 5900 &
+
+echo "Starting noVNC web interface..."
+pkill -f websockify || true
+cd /opt/novnc && python3 -m websockify --web=. 6080 localhost:5900 &
+
+echo "Waiting for services to start..."
+sleep 3
+
+echo "Starting supergateway with args: \$@"
+exec supergateway "\$@"
+EOF
+
+RUN chmod +x /usr/local/bin/start-with-vnc.sh
+
+# Switch back to non-root user
+USER node
+
+# Set display environment
+ENV DISPLAY=:99
+
+# Use our custom startup script
+ENTRYPOINT ["/usr/local/bin/start-with-vnc.sh"]

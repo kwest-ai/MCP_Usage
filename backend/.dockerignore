@@ -1,0 +1,2 @@
+# Backend service only (for production, use with separate infrastructure services)
+poetry.lock

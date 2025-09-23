@@ -1,0 +1,175 @@
+version: "3.9"
+
+services:
+  # Database Service
+  postgres:
+    image: postgres:16
+    container_name: automation_postgres
+    environment:
+      POSTGRES_DB: automation
+      POSTGRES_USER: automation
+      POSTGRES_PASSWORD: automation123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - automation_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U automation"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Object Storage Service
+  minio:
+    image: minio/minio:latest
+    container_name: automation_minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123456
+    ports:
+      - "9000:9000"  # API
+      - "9001:9001"  # Console
+    volumes:
+      - minio_data:/data
+    networks:
+      - automation_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # MinIO bucket initialization
+  minio-init:
+    image: minio/mc:latest
+    container_name: automation_minio_init
+    depends_on:
+      - minio
+    networks:
+      - automation_network
+    entrypoint: >
+      /bin/sh -c "
+      sleep 10;
+      /usr/bin/mc alias set myminio http://minio:9000 minio minio123456;
+      /usr/bin/mc mb myminio/artifacts || true;
+      /usr/bin/mc policy set public myminio/artifacts;
+      exit 0;
+      "
+
+  # Backend API Service
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: automation_backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./backend/.env.docker
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock  # For spawning exec containers
+      - ./backend:/app  # For development hot reload
+    networks:
+      - automation_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Database Migration Service (runs once)
+  migration:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: automation_migration
+    env_file:
+      - ./backend/.env.docker
+    networks:
+      - automation_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c "
+      alembic upgrade head &&
+      echo 'Database migration completed'
+      "
+    restart: "no"
+
+  # Playwright MCP via SuperGateway
+  playwright-mcp-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.playwright-gateway
+    container_name: automation_playwright_mcp
+    command: [
+      "--stdio", "npx @playwright/mcp --no-sandbox --executable-path=/usr/bin/chromium-browser",
+      "--port", "3001",
+      "--cors",
+      "--healthEndpoint", "/healthz",
+      "--logLevel", "info"
+    ]
+    ports:
+      - "3001:3001"
+      - "5900:5900"  # VNC port
+      - "6080:6080"  # noVNC web interface
+    networks:
+      - automation_network
+    environment:
+      - DISPLAY=:99
+    volumes:
+      - ./playwright-data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Appium MCP via SuperGateway (when available)
+  appium-mcp-gateway:
+    image: supercorp/supergateway:latest
+    container_name: automation_appium_mcp
+    command: [
+      "--stdio", "npx -y @appium/mcp-server",
+      "--port", "3002",
+      "--cors", 
+      "--healthEndpoint", "/healthz",
+      "--logLevel", "info"
+    ]
+    ports:
+      - "3002:3002"
+    networks:
+      - automation_network
+    environment:
+      - ANDROID_HOME=/opt/android-sdk
+    volumes:
+      - ./appium-data:/app/data
+      - /dev/bus/usb:/dev/bus/usb
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3002/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    profiles:
+      - appium  # Optional service, enable with --profile appium
+
+volumes:
+  postgres_data:
+  minio_data:
+
+networks:
+  automation_network:
+    driver: bridge
+    name: automation_network
